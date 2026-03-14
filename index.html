@@ -1,0 +1,932 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Moss Drop - Free HTML5 Game</title>
+  <meta name="description" content="Play Moss Drop - Tap to jump between moss patches and dodge falling debris with random boosts.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#1a2e1a">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Moss Drop - Free HTML5 Game">
+  <meta property="og:description" content="Play Moss Drop - Tap to jump between moss patches and dodge falling debris with random boosts.">
+  <meta property="og:url" content="https://balinti.github.io/moss-drop/">
+  <meta property="og:image" content="https://balinti.github.io/moss-drop/og.png">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0d1a0d;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Segoe UI', Arial, sans-serif;
+      touch-action: none;
+    }
+    #wrap {
+      position: relative;
+      width: min(420px, 100vw);
+      height: min(750px, 100vh);
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+    }
+    #seo-text {
+      position: absolute;
+      left: -9999px;
+      top: -9999px;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+</div>
+<div id="seo-text">
+  <h1>Moss Drop</h1>
+  <p>Moss Drop is a free hyper-casual HTML5 game. Tap to cycle between three mossy pads, survive falling debris, and rack up combos. Each pad sinks under your weight — stay too long and you'll dunk! Land perfectly on the beat for bonus points and spectacular particle effects. How long can you survive the moss drop?</p>
+  <ul>
+    <li>Three-lane moss pad survival game</li>
+    <li>Combo multipliers for perfect landings and near-misses</li>
+    <li>Escalating debris patterns: acorns, double drops, branch sweeps, bounce nuts</li>
+    <li>Particle effects and screen shake</li>
+    <li>Free to play in any modern browser, no download needed</li>
+  </ul>
+</div>
+<script>
+(function(){
+'use strict';
+
+// ── Constants ────────────────────────────────────────────────
+const W = 420, H = 750;
+const PAD_COUNT = 3;
+const PAD_W = 90, PAD_H = 22;
+const PAD_Y = H - 160;
+const PAD_XS = [W/2 - 130, W/2, W/2 + 130]; // center x of each pad
+const PAD_SINK_MAX = 55;   // px a pad can sink before dunk
+const PAD_SINK_RATE = 0.9; // px per frame added to sink
+const PAD_RISE_RATE = 1.8; // px per frame recovery when not on it
+const PLAYER_W = 28, PLAYER_H = 36;
+const GRAVITY = 0.55;
+const JUMP_VY = -13.5;
+const BEAT_INTERVAL = 600; // ms per beat
+const PERFECT_WINDOW = 90; // ms around beat centre = perfect
+const HITSTOP_PERFECT = 3;
+const HITSTOP_DEATH = 8;
+const SHAKE_DEATH = 12;
+const SHAKE_HIT = 5;
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+// ── Setup canvas ─────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+canvas.width  = W * DPR;
+canvas.height = H * DPR;
+ctx.scale(DPR, DPR);
+
+// ── Persistent state ─────────────────────────────────────────
+let best = parseInt(localStorage.getItem('mossDrop_best') || '0', 10);
+
+// ── Game state ───────────────────────────────────────────────
+let state = 'start';
+let score, combo, multiplier;
+let hue, hueSpeed;
+let shake, shakeFrames;
+let hitstop;
+let beatTimer; // ms since last beat
+let difficulty; // 0..1
+let elapsed;    // ms total
+let particles;
+let debris;
+let pads;       // [{sinkY, rising}]
+let player;     // {lane, x, y, vy, jumping, landFrame}
+let lastTime;
+let spawnQueue; // scheduled hazard events
+
+// ── Init/Reset ───────────────────────────────────────────────
+function reset(){
+  score = 0; combo = 0; multiplier = 1;
+  hue = 100; hueSpeed = 0.15;
+  shake = 0; shakeFrames = 0; hitstop = 0;
+  beatTimer = 0;
+  difficulty = 0; elapsed = 0;
+  particles = [];
+  debris = [];
+  spawnQueue = [];
+
+  pads = Array.from({length: PAD_COUNT}, () => ({ sinkY: 0 }));
+
+  const startLane = 1;
+  player = {
+    lane: startLane,
+    x: PAD_XS[startLane],
+    y: PAD_Y - PLAYER_H,
+    vy: 0,
+    jumping: false,
+    landFrame: 0,
+    squishFrame: 0,
+    dead: false,
+    invincible: 0
+  };
+
+  scheduleNextHazard(1200);
+  lastTime = null;
+}
+
+// ── Scheduling ───────────────────────────────────────────────
+function scheduleNextHazard(delay){
+  const time = elapsed + delay;
+  spawnQueue.push({ time, spawned: false });
+}
+
+function spawnHazard(){
+  difficulty = Math.min(1, elapsed / 60000);
+  const roll = Math.random();
+  let type;
+  if (difficulty < 0.2)        type = 'single';
+  else if (difficulty < 0.45)  type = roll < 0.5 ? 'single' : 'double';
+  else if (difficulty < 0.7)   type = roll < 0.35 ? 'single' : roll < 0.65 ? 'double' : 'bounce';
+  else                          type = roll < 0.25 ? 'single' : roll < 0.5 ? 'double' : roll < 0.75 ? 'bounce' : 'sweep';
+
+  emitHazard(type);
+
+  const baseDelay = Math.max(900, 2200 - difficulty * 1300);
+  scheduleNextHazard(baseDelay + Math.random() * 400 - 200);
+}
+
+function emitHazard(type){
+  // ensure never all 3 lanes blocked simultaneously in same window
+  if(type === 'single'){
+    const lane = randi(PAD_COUNT);
+    spawnDrop(lane, 'acorn');
+  } else if(type === 'double'){
+    const exclude = randi(PAD_COUNT);
+    for(let l=0; l<PAD_COUNT; l++) if(l!==exclude) spawnDrop(l,'acorn');
+  } else if(type === 'bounce'){
+    const lane = randi(PAD_COUNT);
+    spawnBounce(lane);
+  } else if(type === 'sweep'){
+    // always misses one gap
+    spawnSweep();
+  }
+}
+
+function spawnDrop(lane, kind){
+  debris.push({
+    type: 'drop',
+    kind,
+    lane,
+    x: PAD_XS[lane],
+    y: -30,
+    vy: 4 + difficulty * 3 + Math.random(),
+    r: kind==='acorn' ? 14 : 10,
+    hit: false,
+    shadow: true
+  });
+}
+
+function spawnBounce(lane){
+  debris.push({
+    type: 'bounce',
+    lane,
+    x: PAD_XS[lane],
+    y: -30,
+    vy: 3 + difficulty * 2,
+    bounced: false,
+    bounceTarget: null,
+    r: 13,
+    hit: false,
+    shadow: true
+  });
+}
+
+function spawnSweep(){
+  // horizontal log sweeping across; gap lane guaranteed safe
+  const gapLane = randi(PAD_COUNT);
+  const dir = Math.random() < 0.5 ? 1 : -1;
+  const startX = dir === 1 ? -80 : W + 80;
+  debris.push({
+    type: 'sweep',
+    gapLane,
+    x: startX,
+    y: PAD_Y - 20 + Math.random() * (-200),
+    vx: dir * (2 + difficulty * 2.5),
+    vy: 0,
+    w: 320, h: 20,
+    hit: false,
+    shadow: false
+  });
+}
+
+// ── Particles ────────────────────────────────────────────────
+function emit(x, y, count, opts={}){
+  for(let i=0; i<count; i++){
+    const angle = Math.random() * Math.PI * 2;
+    const spd = (opts.spd || 3) * (0.5 + Math.random());
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd - (opts.upward ? 2 : 0),
+      life: 1,
+      decay: 0.03 + Math.random() * 0.03,
+      r: (opts.r || 4) * (0.5 + Math.random()),
+      hue: opts.hue !== undefined ? opts.hue : (hue + Math.random()*40 - 20),
+      sat: opts.sat || 65,
+      lit: opts.lit || 60
+    });
+  }
+}
+
+// ── Beat system ──────────────────────────────────────────────
+function getBeatPhase(){
+  // returns 0..1 where 0 = exactly on beat
+  return beatTimer / BEAT_INTERVAL;
+}
+function isBeatPerfect(){
+  const t = beatTimer % BEAT_INTERVAL;
+  return t < PERFECT_WINDOW / 2 || t > BEAT_INTERVAL - PERFECT_WINDOW / 2;
+}
+
+// ── Input ────────────────────────────────────────────────────
+function handleInput(){
+  if(state === 'start'){
+    state = 'playing';
+    reset();
+  } else if(state === 'gameover'){
+    state = 'playing';
+    reset();
+  } else if(state === 'playing'){
+    jump();
+  }
+}
+
+document.addEventListener('pointerdown', handleInput);
+document.addEventListener('keydown', e => {
+  if(e.code === 'Space' || e.code === 'Enter') handleInput();
+});
+
+// ── Jump / cycle lane ────────────────────────────────────────
+function jump(){
+  if(hitstop > 0) return;
+  const prevLane = player.lane;
+  player.lane = (player.lane + 1) % PAD_COUNT;
+  player.jumping = true;
+  player.vy = JUMP_VY;
+
+  // Check perfect timing
+  if(isBeatPerfect()){
+    combo++;
+    multiplier = Math.min(8, 1 + Math.floor(combo / 3));
+    score += 5 * multiplier;
+    hitstop = HITSTOP_PERFECT;
+    emit(player.x, player.y, 18, { spd: 5, upward: true, hue, sat:80, lit:70 });
+    emit(player.x, player.y + PLAYER_H/2, 10, { spd: 3, hue: hue+40, r:3 });
+    // combo sparkles
+    if(combo > 0 && combo % 3 === 0){
+      for(let i=0;i<3;i++) emit(player.x + (Math.random()-0.5)*60, player.y - Math.random()*50, 6, {spd:4, hue: hue+80, lit:80});
+    }
+  }
+
+  // puff on lift-off
+  emit(PAD_XS[prevLane], PAD_Y + pads[prevLane].sinkY, 8, { spd:2, upward:true, hue:120, sat:60, lit:50, r:5 });
+}
+
+// ── Landing ──────────────────────────────────────────────────
+function land(){
+  player.jumping = false;
+  player.vy = 0;
+  player.squishFrame = 8;
+  player.landFrame = 0;
+
+  const pad = pads[player.lane];
+  emit(player.x, PAD_Y + pad.sinkY, 12, { spd:3, upward:false, hue:100+Math.random()*30, sat:55, lit:45, r:6 });
+}
+
+// ── Hitbox helpers ───────────────────────────────────────────
+function playerHitbox(){
+  return { x: player.x - PLAYER_W/2, y: player.y, w: PLAYER_W, h: PLAYER_H };
+}
+
+function circleRect(cx, cy, cr, rx, ry, rw, rh){
+  const nearX = Math.max(rx, Math.min(cx, rx+rw));
+  const nearY = Math.max(ry, Math.min(cy, ry+rh));
+  const dx = cx - nearX, dy = cy - nearY;
+  return dx*dx + dy*dy < cr*cr;
+}
+
+function rectsOverlap(ax,ay,aw,ah, bx,by,bw,bh){
+  return ax < bx+bw && ax+aw > bx && ay < by+bh && ay+ah > by;
+}
+
+// ── Near-miss detection ──────────────────────────────────────
+function checkNearMiss(d){
+  if(d.nearMissChecked) return;
+  d.nearMissChecked = true;
+  const ph = playerHitbox();
+  // expand hitbox for near-miss zone
+  const margin = 24;
+  const inZone = rectsOverlap(ph.x-margin, ph.y-margin, ph.w+margin*2, ph.h+margin*2,
+                               d.x - d.r, d.y - d.r, d.r*2, d.r*2);
+  const notHit = !rectsOverlap(ph.x, ph.y, ph.w, ph.h, d.x-d.r, d.y-d.r, d.r*2, d.r*2);
+  if(inZone && notHit){
+    combo++;
+    multiplier = Math.min(8, 1 + Math.floor(combo / 3));
+    score += 2 * multiplier;
+    hitstop = 2;
+    emit(d.x, d.y, 10, { spd:4, hue: hue+60, sat:80, lit:75, r:3 });
+  }
+}
+
+// ── Die ──────────────────────────────────────────────────────
+function die(){
+  if(player.dead) return;
+  player.dead = true;
+  hitstop = HITSTOP_DEATH;
+  shake = SHAKE_DEATH; shakeFrames = 30;
+  emit(player.x, player.y + PLAYER_H/2, 35, { spd:7, hue:30, sat:90, lit:60 });
+  emit(player.x, player.y + PLAYER_H/2, 20, { spd:4, hue:hue, sat:80, lit:50 });
+  if(score > best){ best = score; localStorage.setItem('mossDrop_best', best); }
+  setTimeout(()=>{ state = 'gameover'; }, 900);
+}
+
+// ── Update ───────────────────────────────────────────────────
+function update(dt){
+  if(hitstop > 0){ hitstop--; return; }
+
+  elapsed += dt;
+  beatTimer += dt;
+  if(beatTimer >= BEAT_INTERVAL) beatTimer -= BEAT_INTERVAL;
+  hue = (hue + hueSpeed) % 360;
+
+  // screen shake decay
+  if(shakeFrames > 0){ shakeFrames--; if(shakeFrames<=0) shake=0; }
+
+  // spawn queue
+  for(let i=spawnQueue.length-1; i>=0; i--){
+    const ev = spawnQueue[i];
+    if(!ev.spawned && elapsed >= ev.time){
+      ev.spawned = true;
+      spawnHazard();
+      spawnQueue.splice(i,1);
+    }
+  }
+
+  // passive score tick
+  score += multiplier * 0.05;
+
+  // ── Player physics ──
+  if(player.jumping){
+    player.vy += GRAVITY;
+    player.y += player.vy;
+    player.x += (PAD_XS[player.lane] - player.x) * 0.18; // smooth horizontal move
+
+    // check landing
+    const padY = PAD_Y + pads[player.lane].sinkY;
+    if(player.y + PLAYER_H >= padY && player.vy >= 0){
+      player.y = padY - PLAYER_H;
+      land();
+    }
+    // fell off bottom → die
+    if(player.y > H + 50) die();
+  } else {
+    player.x = PAD_XS[player.lane];
+    const pad = pads[player.lane];
+    player.y = PAD_Y + pad.sinkY - PLAYER_H;
+
+    // sink the pad under player
+    pad.sinkY += PAD_SINK_RATE * (1 + difficulty * 0.5);
+    if(pad.sinkY >= PAD_SINK_MAX) die(); // dunked
+
+    player.landFrame++;
+    if(player.squishFrame > 0) player.squishFrame--;
+  }
+
+  // recover non-occupied pads
+  for(let l=0; l<PAD_COUNT; l++){
+    if(l !== player.lane || player.jumping){
+      if(pads[l].sinkY > 0) pads[l].sinkY = Math.max(0, pads[l].sinkY - PAD_RISE_RATE);
+    }
+  }
+
+  // ── Debris ──
+  for(let i=debris.length-1; i>=0; i--){
+    const d = debris[i];
+    if(d.hit){ debris.splice(i,1); continue; }
+
+    if(d.type === 'drop'){
+      d.y += d.vy;
+      // shadow telegraph handled in draw
+
+      // near-miss check after passing player height
+      if(d.y > player.y + PLAYER_H && !d.nearMissChecked){
+        checkNearMiss(d);
+      }
+
+      // collision with player
+      if(!player.dead){
+        const ph = playerHitbox();
+        if(circleRect(d.x, d.y, d.r, ph.x, ph.y, ph.w, ph.h)){
+          if(!player.jumping || player.lane === d.lane){
+            d.hit = true;
+            emit(d.x, d.y, 15, { spd:5, hue:30, sat:80, lit:70, r:4 });
+            shake = SHAKE_HIT; shakeFrames = 12;
+            die();
+          }
+        }
+      }
+
+      if(d.y > H + 40) debris.splice(i,1);
+
+    } else if(d.type === 'bounce'){
+      d.y += d.vy;
+      d.vy += GRAVITY * 0.5;
+
+      // bounce off ground
+      if(!d.bounced && d.y >= PAD_Y - d.r){
+        d.bounced = true;
+        d.vy = -(Math.abs(d.vy) * 0.7 + 5);
+        d.bounceTarget = (d.lane + (Math.random()<0.5?-1:1) + PAD_COUNT) % PAD_COUNT;
+        emit(d.x, d.y, 8, { spd:3, hue:60, sat:70, lit:60, r:4 });
+      }
+      if(d.bounced && d.bounceTarget !== null){
+        d.x += (PAD_XS[d.bounceTarget] - d.x) * 0.1;
+      }
+
+      if(!player.dead){
+        const ph = playerHitbox();
+        if(circleRect(d.x, d.y, d.r, ph.x, ph.y, ph.w, ph.h)){
+          d.hit = true;
+          emit(d.x, d.y, 15, { spd:5, hue:30, sat:80, lit:70, r:4 });
+          shake = SHAKE_HIT; shakeFrames = 12;
+          die();
+        }
+      }
+
+      if(d.y > H + 60) debris.splice(i,1);
+
+    } else if(d.type === 'sweep'){
+      d.x += d.vx;
+
+      if(!player.dead && !player.jumping){
+        const ph = playerHitbox();
+        const sw = d.w, sh = d.h;
+        const sx = d.x - sw/2, sy = d.y - sh/2;
+        if(rectsOverlap(ph.x, ph.y, ph.w, ph.h, sx, sy, sw, sh)){
+          if(player.lane !== d.gapLane){
+            emit(player.x, player.y+PLAYER_H/2, 15, { spd:5, hue:20, sat:80, lit:60, r:4 });
+            shake = SHAKE_HIT; shakeFrames = 12;
+            die();
+          }
+        }
+      }
+
+      if(d.x < -W || d.x > W*2) debris.splice(i,1);
+    }
+  }
+
+  // ── Particles ──
+  for(let i=particles.length-1; i>=0; i--){
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.1;
+    p.life -= p.decay;
+    if(p.life <= 0) particles.splice(i,1);
+  }
+}
+
+// ── Draw ─────────────────────────────────────────────────────
+function draw(){
+  // shake transform
+  let ox=0, oy=0;
+  if(shakeFrames > 0 && shake > 0){
+    ox = (Math.random()-0.5) * shake * 2;
+    oy = (Math.random()-0.5) * shake * 2;
+  }
+  ctx.save();
+  ctx.translate(ox, oy);
+
+  // background gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, `hsl(${hue+200},30%,8%)`);
+  bg.addColorStop(1, `hsl(${hue+160},25%,14%)`);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // ground glow
+  ctx.save();
+  const groundGrad = ctx.createLinearGradient(0, PAD_Y - 10, 0, PAD_Y + 40);
+  groundGrad.addColorStop(0, `hsla(${hue},50%,30%,0.15)`);
+  groundGrad.addColorStop(1, `hsla(${hue},50%,10%,0)`);
+  ctx.fillStyle = groundGrad;
+  ctx.fillRect(0, PAD_Y - 10, W, 60);
+  ctx.restore();
+
+  if(state === 'start'){
+    drawStart();
+    ctx.restore();
+    return;
+  }
+
+  // debris telegraphs (shadows on ground)
+  for(const d of debris){
+    if(d.shadow && d.type === 'drop'){
+      const alpha = Math.max(0, Math.min(0.6, (PAD_Y - d.y) / H * 1.5));
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = `hsla(0,0%,0%,0.5)`;
+      ctx.beginPath();
+      ctx.ellipse(d.x, PAD_Y, d.r * 0.8, 5, 0, 0, Math.PI*2);
+      ctx.fill();
+      // warning ring
+      ctx.strokeStyle = `hsla(30,100%,60%,${alpha})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(d.x, PAD_Y - 10, d.r + 4, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // draw pads
+  for(let l=0; l<PAD_COUNT; l++){
+    drawPad(l);
+  }
+
+  // draw debris
+  for(const d of debris){
+    drawDebris(d);
+  }
+
+  // draw player
+  if(!player.dead){
+    drawPlayer();
+  }
+
+  // particles
+  for(const p of particles){
+    ctx.save();
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = `hsl(${p.hue},${p.sat}%,${p.lit}%)`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // HUD
+  drawHUD();
+
+  if(state === 'gameover'){
+    drawGameover();
+  }
+
+  ctx.restore();
+}
+
+function drawPad(l){
+  const pad = pads[l];
+  const cx = PAD_XS[l];
+  const cy = PAD_Y + pad.sinkY;
+  const isActive = !player.jumping && player.lane === l;
+  const sinkRatio = pad.sinkY / PAD_SINK_MAX;
+
+  // sink meter bar behind pad
+  if(isActive && pad.sinkY > 0){
+    const barH = 6;
+    const barW = PAD_W - 10;
+    const bx = cx - barW/2;
+    const by = cy + PAD_H + 4;
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.beginPath(); ctx.roundRect(bx, by, barW, barH, 3); ctx.fill();
+    const fillCol = sinkRatio < 0.5
+      ? `hsl(${120 - sinkRatio*240},80%,50%)`
+      : `hsl(${120 - sinkRatio*240},100%,55%)`;
+    ctx.fillStyle = fillCol;
+    ctx.beginPath(); ctx.roundRect(bx, by, barW * sinkRatio, barH, 3); ctx.fill();
+  }
+
+  // pad body
+  const padGrad = ctx.createLinearGradient(cx, cy, cx, cy + PAD_H);
+  const baseHue = 110 + l * 10;
+  padGrad.addColorStop(0, `hsl(${baseHue + hue*0.05},60%,${isActive ? 42 : 35}%)`);
+  padGrad.addColorStop(1, `hsl(${baseHue + hue*0.05},45%,${isActive ? 28 : 22}%)`);
+
+  ctx.save();
+  ctx.shadowBlur = isActive ? 12 : 6;
+  ctx.shadowColor = `hsla(${baseHue + hue*0.05},70%,40%,0.6)`;
+  ctx.fillStyle = padGrad;
+  ctx.beginPath();
+  ctx.roundRect(cx - PAD_W/2, cy, PAD_W, PAD_H, 8);
+  ctx.fill();
+
+  // moss texture bumps
+  ctx.fillStyle = `hsla(${baseHue + hue*0.05},55%,50%,0.4)`;
+  for(let i=0; i<5; i++){
+    const bx = cx - PAD_W/2 + 8 + i * (PAD_W-16)/4;
+    ctx.beginPath();
+    ctx.ellipse(bx, cy + 5, 6, 5, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // edge highlight
+  ctx.strokeStyle = `hsla(${baseHue + hue*0.05},70%,60%,0.5)`;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(cx - PAD_W/2, cy, PAD_W, PAD_H, 8);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawPlayer(){
+  const px = player.x;
+  const py = player.y;
+  const squish = player.squishFrame / 8;
+  const scaleX = 1 + squish * 0.25;
+  const scaleY = 1 - squish * 0.2;
+  const pw = PLAYER_W * scaleX;
+  const ph = PLAYER_H * scaleY;
+
+  ctx.save();
+  ctx.translate(px, py + PLAYER_H);
+  ctx.scale(scaleX, scaleY);
+  ctx.translate(-px, -(py + PLAYER_H));
+
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(px, py + ph + 4, pw/2, 5, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // body
+  const bodyGrad = ctx.createLinearGradient(px - pw/2, py, px + pw/2, py + ph);
+  bodyGrad.addColorStop(0, `hsl(${hue+20},70%,60%)`);
+  bodyGrad.addColorStop(1, `hsl(${hue},60%,40%)`);
+  ctx.fillStyle = bodyGrad;
+  ctx.shadowBlur = 10;
+  ctx.shadowColor = `hsla(${hue},70%,60%,0.7)`;
+  ctx.beginPath();
+  ctx.roundRect(px - pw/2, py, pw, ph * 0.72, [8, 8, 4, 4]);
+  ctx.fill();
+
+  // head
+  ctx.fillStyle = `hsl(${hue+10},65%,62%)`;
+  ctx.beginPath();
+  ctx.arc(px, py + 8, pw * 0.38, 0, Math.PI*2);
+  ctx.fill();
+
+  // eyes
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(px - 5, py + 7, 4, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(px + 5, py + 7, 4, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = `hsl(${hue+180},80%,25%)`;
+  ctx.beginPath(); ctx.arc(px - 4.5, py + 7.5, 2.5, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(px + 5.5, py + 7.5, 2.5, 0, Math.PI*2); ctx.fill();
+
+  // legs (running anim)
+  const legAnim = Math.sin(Date.now() * 0.015) * 6;
+  ctx.strokeStyle = `hsl(${hue},55%,45%)`;
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(px - 6, py + ph * 0.72);
+  ctx.lineTo(px - 6 + legAnim, py + ph);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(px + 6, py + ph * 0.72);
+  ctx.lineTo(px + 6 - legAnim, py + ph);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawDebris(d){
+  ctx.save();
+  if(d.type === 'drop'){
+    // acorn
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = 'hsla(30,80%,50%,0.6)';
+    ctx.fillStyle = `hsl(25,65%,40%)`;
+    ctx.beginPath();
+    ctx.ellipse(d.x, d.y + d.r*0.1, d.r * 0.82, d.r, 0, 0, Math.PI*2);
+    ctx.fill();
+    // cap
+    ctx.fillStyle = `hsl(35,50%,30%)`;
+    ctx.beginPath();
+    ctx.ellipse(d.x, d.y - d.r*0.65, d.r * 0.7, d.r * 0.45, 0, 0, Math.PI*2);
+    ctx.fill();
+    // stem
+    ctx.strokeStyle = `hsl(35,50%,30%)`;
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(d.x, d.y - d.r); ctx.lineTo(d.x, d.y - d.r - 7); ctx.stroke();
+
+  } else if(d.type === 'bounce'){
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = 'hsla(50,90%,60%,0.7)';
+    ctx.fillStyle = `hsl(50,80%,55%)`;
+    ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI*2); ctx.fill();
+    // spin lines
+    ctx.strokeStyle = `hsl(50,60%,40%)`;
+    ctx.lineWidth = 2;
+    for(let i=0; i<4; i++){
+      const a = (Date.now() * 0.008 + i * Math.PI/2) % (Math.PI*2);
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y);
+      ctx.lineTo(d.x + Math.cos(a)*d.r*0.8, d.y + Math.sin(a)*d.r*0.8);
+      ctx.stroke();
+    }
+
+  } else if(d.type === 'sweep'){
+    const sw = d.w, sh = d.h;
+    const sx = d.x - sw/2, sy = d.y - sh/2;
+    ctx.shadowBlur = 12;
+    ctx.shadowColor = 'hsla(20,70%,40%,0.6)';
+    const logGrad = ctx.createLinearGradient(0, sy, 0, sy+sh);
+    logGrad.addColorStop(0, `hsl(28,55%,35%)`);
+    logGrad.addColorStop(1, `hsl(28,45%,22%)`);
+    ctx.fillStyle = logGrad;
+    ctx.beginPath(); ctx.roundRect(sx, sy, sw, sh, 6); ctx.fill();
+    // grain lines
+    ctx.strokeStyle = `hsla(28,40%,50%,0.3)`;
+    ctx.lineWidth = 1;
+    for(let i=1; i<4; i++){
+      ctx.beginPath(); ctx.moveTo(sx, sy + i * sh/4); ctx.lineTo(sx+sw, sy + i * sh/4); ctx.stroke();
+    }
+    // gap indicator — safe lane glow
+    const gx = PAD_XS[d.gapLane];
+    ctx.fillStyle = `hsla(110,80%,60%,0.18)`;
+    ctx.beginPath(); ctx.roundRect(gx - PAD_W/2 - 5, sy - 2, PAD_W + 10, sh + 4, 4); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawHUD(){
+  // Score
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = `hsla(${hue},70%,60%,0.5)`;
+  ctx.fillStyle = `hsl(${hue},60%,85%)`;
+  ctx.font = `bold 38px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillText(Math.floor(score), W/2, 70);
+
+  // Best
+  ctx.font = `16px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsla(${hue},40%,70%,0.7)`;
+  ctx.fillText(`BEST ${best}`, W/2, 94);
+
+  // Multiplier
+  if(multiplier > 1){
+    ctx.font = `bold 20px 'Segoe UI', Arial, sans-serif`;
+    ctx.fillStyle = `hsl(${hue+60},90%,70%)`;
+    ctx.shadowColor = `hsla(${hue+60},90%,60%,0.8)`;
+    ctx.fillText(`×${multiplier}  COMBO ${combo}`, W/2, 120);
+  }
+
+  // Beat pulse indicator
+  const beatPhase = beatTimer / BEAT_INTERVAL;
+  const pulse = Math.sin(beatPhase * Math.PI * 2) * 0.5 + 0.5;
+  ctx.globalAlpha = 0.15 + pulse * 0.25;
+  ctx.strokeStyle = `hsl(${hue},70%,60%)`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(W/2, H - 40, 12 + pulse * 4, 0, Math.PI*2);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Lane arrows (show next lane)
+  if(!player.dead && state === 'playing'){
+    const nextLane = (player.lane + 1) % PAD_COUNT;
+    const nx = PAD_XS[nextLane];
+    ctx.fillStyle = `hsla(${hue},70%,70%,0.35)`;
+    ctx.beginPath();
+    ctx.moveTo(nx, PAD_Y - 40);
+    ctx.lineTo(nx - 10, PAD_Y - 55);
+    ctx.lineTo(nx + 10, PAD_Y - 55);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawStart(){
+  ctx.save();
+  // title card
+  const cardY = H * 0.3;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.roundRect(W/2 - 160, cardY - 50, 320, 180, 16); ctx.fill();
+
+  ctx.textAlign = 'center';
+  ctx.shadowBlur = 16;
+  ctx.shadowColor = `hsla(${hue},80%,60%,0.7)`;
+  ctx.font = `bold 52px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsl(${hue},70%,75%)`;
+  ctx.fillText('Moss Drop', W/2, cardY + 12);
+
+  ctx.font = `18px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsla(${hue},50%,80%,0.85)`;
+  ctx.shadowBlur = 6;
+  ctx.fillText('SINKSTEP', W/2, cardY + 42);
+
+  ctx.font = `16px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsla(0,0%,90%,0.7)`;
+  ctx.shadowBlur = 0;
+  ctx.fillText('Tap pads to cycle lanes', W/2, cardY + 78);
+  ctx.fillText('Stay too long — you sink!', W/2, cardY + 100);
+
+  // pulse tap hint
+  const pulse = Math.sin(Date.now() * 0.003) * 0.5 + 0.5;
+  ctx.globalAlpha = 0.5 + pulse * 0.5;
+  ctx.font = `bold 20px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsl(${hue+40},80%,80%)`;
+  ctx.fillText('TAP TO START', W/2, H * 0.72);
+  ctx.restore();
+}
+
+function drawGameover(){
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, W, H);
+
+  const cy = H * 0.38;
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.beginPath(); ctx.roundRect(W/2 - 150, cy - 60, 300, 200, 16); ctx.fill();
+
+  ctx.textAlign = 'center';
+  ctx.shadowBlur = 12;
+  ctx.shadowColor = `hsla(${hue},70%,50%,0.6)`;
+  ctx.font = `bold 36px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsl(${hue},70%,78%)`;
+  ctx.fillText('MOSS OUT', W/2, cy);
+
+  ctx.font = `bold 48px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = `hsla(${hue+60},80%,60%,0.8)`;
+  ctx.fillText(Math.floor(score), W/2, cy + 52);
+
+  ctx.font = `16px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsla(${hue},50%,75%,0.8)`;
+  ctx.shadowBlur = 0;
+  ctx.fillText(`Best: ${best}`, W/2, cy + 82);
+
+  const pulse = Math.sin(Date.now() * 0.004) * 0.5 + 0.5;
+  ctx.globalAlpha = 0.5 + pulse * 0.5;
+  ctx.font = `bold 20px 'Segoe UI', Arial, sans-serif`;
+  ctx.fillStyle = `hsl(${hue+40},80%,80%)`;
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = `hsla(${hue+40},80%,60%,0.6)`;
+  ctx.fillText('TAP TO RETRY', W/2, H * 0.72);
+  ctx.restore();
+}
+
+// ── Main loop ─────────────────────────────────────────────────
+function loop(ts){
+  requestAnimationFrame(loop);
+  if(lastTime === null){ lastTime = ts; }
+  const rawDt = Math.min(ts - lastTime, 50);
+  lastTime = ts;
+
+  if(state === 'playing'){
+    update(rawDt);
+  } else {
+    // idle hue animation on start/gameover screens
+    hue = (hue + 0.08) % 360;
+  }
+
+  draw();
+}
+
+// ── Start ─────────────────────────────────────────────────────
+hue = 110;
+requestAnimationFrame(loop);
+
+// ── Utility ───────────────────────────────────────────────────
+function randi(n){ return Math.floor(Math.random() * n); }
+
+// roundRect polyfill for older browsers
+if(!CanvasRenderingContext2D.prototype.roundRect){
+  CanvasRenderingContext2D.prototype.roundRect = function(x,y,w,h,r){
+    if(typeof r === 'number') r = [r,r,r,r];
+    const [tl,tr,br,bl] = Array.isArray(r) ? [...r,...r].slice(0,4) : [r,r,r,r];
+    this.moveTo(x+tl, y);
+    this.lineTo(x+w-tr, y); this.arcTo(x+w, y, x+w, y+tr, tr);
+    this.lineTo(x+w, y+h-br); this.arcTo(x+w, y+h, x+w-br, y+h, br);
+    this.lineTo(x+bl, y+h); this.arcTo(x, y+h, x, y+h-bl, bl);
+    this.lineTo(x, y+tl); this.arcTo(x, y, x+tl, y, tl);
+    this.closePath();
+    return this;
+  };
+}
+
+})();
+</script>
+</body>
+</html>
